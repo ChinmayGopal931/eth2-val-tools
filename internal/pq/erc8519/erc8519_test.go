@@ -46,11 +46,15 @@ func fastKDF(t *testing.T) Module {
 }
 
 func TestKeystoreVectors(t *testing.T) {
+	// https://ercs.ethereum.org/ERCS/erc-8519#test-cases
+	const fullPubkey = "a981d7cfc5f9ca875237a6beb0db78ecc00eb892783b39ff49d3bd750b317fb11a4c1b5d14cf2666"
+
 	tests := []struct {
 		name     string
 		kdf      Module
 		id       string
 		checksum string
+		legacy   string
 		cipher   string
 		kdfJSON  string
 	}{
@@ -60,7 +64,8 @@ func TestKeystoreVectors(t *testing.T) {
 				"dklen": 64, "n": 262144, "p": 1, "r": 8, "salt": testSalt,
 			}},
 			id:       "8c5b9f4a-2f0e-4b6d-9a3c-1e7d5f2b8a60",
-			checksum: "beacf7fc11c7cc9d51031d749e111ba5fcbd0d7afc7e4bac9d071b4deb3a1003",
+			checksum: "94729b1baa92f72f74cebcb4e1b1ee188a69bc1bcd889975a29a94242ef80b14",
+			legacy:   "beacf7fc11c7cc9d51031d749e111ba5fcbd0d7afc7e4bac9d071b4deb3a1003",
 			cipher:   "418939abcc4966a0a8e8a9963704429ba647c66579fe594b08964fa5dbce5fb2",
 			kdfJSON: `{"function":"scrypt","params":{"dklen":64,"n":262144,"p":1,"r":8,` +
 				`"salt":"` + testSalt + `"},"message":""}`,
@@ -71,7 +76,8 @@ func TestKeystoreVectors(t *testing.T) {
 				"dklen": 64, "c": 262144, "prf": "hmac-sha256", "salt": testSalt,
 			}},
 			id:       "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
-			checksum: "a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168",
+			checksum: "3f25c8415d8756af1a0ee87d01b0b3adfb1b5df854dbc3b0115bc31e9024db7b",
+			legacy:   "a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168",
 			cipher:   "8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8",
 			kdfJSON: `{"function":"pbkdf2","params":{"c":262144,"dklen":64,` +
 				`"prf":"hmac-sha256","salt":"` + testSalt + `"},"message":""}`,
@@ -80,7 +86,7 @@ func TestKeystoreVectors(t *testing.T) {
 
 	password := mustHex(t, testPassword)
 	secret := [32]byte(mustHex(t, testSecret))
-	pubkey := [xmss.PublicKeySize]byte(mustHex(t, testPubkey))
+	pubkey := [xmss.PublicKeySize]byte(mustHex(t, fullPubkey))
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -92,7 +98,7 @@ func TestKeystoreVectors(t *testing.T) {
 			assert.Equal(t, tt.cipher, ks.Crypto.Cipher.Message)
 			assert.Equal(t, 5, ks.Version)
 			assert.Equal(t, "leanxmss", ks.Scheme)
-			assert.Equal(t, testPubkey, ks.Pubkey)
+			assert.Equal(t, fullPubkey, ks.Pubkey)
 			assert.Equal(t, tt.id, ks.UUID)
 			assert.Equal(t, testPath, ks.Path)
 
@@ -104,32 +110,33 @@ func TestKeystoreVectors(t *testing.T) {
 				`,"checksum":{"function":"sha256","params":{},"message":"` + tt.checksum +
 				`"},"cipher":{"function":"aes-256-ctr","params":{"iv":"` + testIV +
 				`"},"message":"` + tt.cipher + `"}},"description":"","scheme":"leanxmss",` +
-				`"pubkey":"` + testPubkey + `","path":"` + testPath + `","uuid":"` + tt.id +
+				`"pubkey":"` + fullPubkey + `","path":"` + testPath + `","uuid":"` + tt.id +
 				`","version":5}`
 			assert.Equal(t, want, string(data))
 
-			// With leanXMSS support this also checks the public key of the seed.
+			// The vectors use the full tree. With leanXMSS support the checksum
+			// passes, but the independent check over only 16 leaves must fail.
 			got, err := Decrypt(data, password, testLeaves)
-			require.NoError(t, err)
-			assert.Equal(t, secret, got)
+			if xmss.Supported {
+				require.EqualError(t, err,
+					"the public key of the decrypted seed over the leaves 0:15 is not the keystore's")
+				assert.Equal(t, [32]byte{}, got)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, secret, got)
+			}
 
 			got, err = Decrypt(data, []byte("wrong"), testLeaves)
 			require.ErrorIs(t, err, ErrInvalidPassword)
 			assert.Equal(t, [32]byte{}, got)
 
-			t.Run("other public key", func(t *testing.T) {
-				if !xmss.Supported {
-					t.Skip("this build has no leanXMSS support: Decrypt does not check " +
-						"the public key")
-				}
-
-				ks.Pubkey = "00" + ks.Pubkey[2:]
+			t.Run("checksum without public key", func(t *testing.T) {
+				ks.Crypto.Checksum.Message = tt.legacy
 				data, err := json.Marshal(ks)
 				require.NoError(t, err)
 
 				got, err := Decrypt(data, password, testLeaves)
-				require.EqualError(t, err,
-					"the public key of the decrypted seed over the leaves 0:15 is not the keystore's")
+				require.ErrorIs(t, err, ErrInvalidPassword)
 				assert.Equal(t, [32]byte{}, got)
 			})
 		})
@@ -344,6 +351,26 @@ func TestDecryptRejects(t *testing.T) {
 			wantErr: `kdf param "dklen" is not an integer`,
 		},
 		{
+			name:    "public key is not hex",
+			mutate:  func(ks *Keystore) { ks.Pubkey = "zz" + ks.Pubkey[2:] },
+			wantErr: "bad public key",
+		},
+		{
+			name:    "public key of 39 bytes",
+			mutate:  func(ks *Keystore) { ks.Pubkey = ks.Pubkey[2:] },
+			wantErr: "bad public key",
+		},
+		{
+			name:    "public key of 41 bytes",
+			mutate:  func(ks *Keystore) { ks.Pubkey += "00" },
+			wantErr: "bad public key",
+		},
+		{
+			name:    "changed public key",
+			mutate:  func(ks *Keystore) { ks.Pubkey = "00" + ks.Pubkey[2:] },
+			wantErr: ErrInvalidPassword.Error(),
+		},
+		{
 			name:    "cipher message is not hex",
 			mutate:  func(ks *Keystore) { ks.Crypto.Cipher.Message = "zz" },
 			wantErr: "bad cipher message",
@@ -360,14 +387,14 @@ func TestDecryptRejects(t *testing.T) {
 			mutate: func(ks *Keystore) {
 				ks.Crypto.Cipher.Message = "00" + ks.Crypto.Cipher.Message[2:]
 			},
-			wantErr: "invalid password",
+			wantErr: ErrInvalidPassword.Error(),
 		},
 		{
 			name: "changed checksum",
 			mutate: func(ks *Keystore) {
 				ks.Crypto.Checksum.Message = "00" + ks.Crypto.Checksum.Message[2:]
 			},
-			wantErr: "invalid password",
+			wantErr: ErrInvalidPassword.Error(),
 		},
 		{
 			name:    "iv is not hex",

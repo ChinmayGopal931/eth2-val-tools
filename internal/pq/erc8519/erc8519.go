@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/scrypt"
@@ -60,7 +59,7 @@ const (
 
 // ErrInvalidPassword is returned by Decrypt when the checksum of the keystore does not
 // match the key derived from the password.
-var ErrInvalidPassword = errors.New("invalid password")
+var ErrInvalidPassword = errors.New("invalid password or modified keystore")
 
 // Module is one of the three crypto modules of a keystore: a function, its parameters and
 // the message it produced.
@@ -205,11 +204,12 @@ func aes256CTR(key, iv, in []byte) ([]byte, error) {
 }
 
 // checksum is the password checksum of a keystore as hex: sha256 of the second half of the
-// decryption key followed by the cipher message.
-func checksum(decryptionKey, cipherMessage []byte) string {
+// decryption key followed by the cipher message and the raw leanXMSS public key.
+func checksum(decryptionKey, cipherMessage []byte, pubkey [xmss.PublicKeySize]byte) string {
 	h := sha256.New()
 	h.Write(decryptionKey[cipherKeyBytes:derivedKeyBytes])
 	h.Write(cipherMessage)
+	h.Write(pubkey[:])
 
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -241,7 +241,7 @@ func Encrypt(
 			Checksum: Module{
 				Function: checksumFunction,
 				Params:   map[string]any{},
-				Message:  checksum(dk, cipherMessage),
+				Message:  checksum(dk, cipherMessage, pubkey),
 			},
 			Cipher: Module{
 				Function: Cipher,
@@ -285,7 +285,7 @@ func New(
 }
 
 // Decrypt returns the account seed of a keystore file. It fails with ErrInvalidPassword
-// when the password does not match the checksum.
+// when the password, cipher message or public key does not match the checksum.
 //
 // A keystore does not record the range of leaves its key was built over, and the public
 // key of a seed depends on it: leaves is that range. In a build with leanXMSS support,
@@ -314,6 +314,13 @@ func Decrypt(data []byte, password []byte, leaves pq.Range) ([32]byte, error) {
 		return accountSeed, fmt.Errorf("unsupported cipher %q", ks.Crypto.Cipher.Function)
 	}
 
+	pubkeyBytes, err := hex.DecodeString(ks.Pubkey)
+	if err != nil || len(pubkeyBytes) != xmss.PublicKeySize {
+		return accountSeed, errors.New("bad public key")
+	}
+
+	pubkey := [xmss.PublicKeySize]byte(pubkeyBytes)
+
 	dk, err := decryptionKey(password, &ks.Crypto.KDF)
 	if err != nil {
 		return accountSeed, err
@@ -324,7 +331,7 @@ func Decrypt(data []byte, password []byte, leaves pq.Range) ([32]byte, error) {
 		return accountSeed, errors.New("bad cipher message")
 	}
 
-	want := checksum(dk, cipherMessage)
+	want := checksum(dk, cipherMessage, pubkey)
 	if subtle.ConstantTimeCompare([]byte(want), []byte(ks.Crypto.Checksum.Message)) != 1 {
 		return accountSeed, ErrInvalidPassword
 	}
@@ -347,7 +354,7 @@ func Decrypt(data []byte, password []byte, leaves pq.Range) ([32]byte, error) {
 		return accountSeed, nil
 	}
 
-	if err := checkPubkey(accountSeed, leaves, ks.Pubkey); err != nil {
+	if err := checkPubkey(accountSeed, leaves, pubkey); err != nil {
 		return [32]byte{}, err
 	}
 
@@ -356,7 +363,7 @@ func Decrypt(data []byte, password []byte, leaves pq.Range) ([32]byte, error) {
 
 // checkPubkey derives the leanXMSS public key of an account seed over a range of leaves
 // and compares it with the public key a keystore names.
-func checkPubkey(accountSeed [32]byte, leaves pq.Range, pubkeyHex string) error {
+func checkPubkey(accountSeed [32]byte, leaves pq.Range, want [xmss.PublicKeySize]byte) error {
 	xmssSeed, err := erc8517.XMSSSeed(accountSeed)
 	if err != nil {
 		return fmt.Errorf("failed to derive the leanXMSS seed: %w", err)
@@ -367,7 +374,7 @@ func checkPubkey(accountSeed [32]byte, leaves pq.Range, pubkeyHex string) error 
 		return fmt.Errorf("failed to derive the leanXMSS public key: %w", err)
 	}
 
-	if !strings.EqualFold(hex.EncodeToString(pubkey[:]), pubkeyHex) {
+	if pubkey != want {
 		return fmt.Errorf(
 			"the public key of the decrypted seed over the leaves %s is not the keystore's", leaves)
 	}
