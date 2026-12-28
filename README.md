@@ -316,6 +316,8 @@ Flags:
 
 `--chain-id` and `--xmss-leaves` are required, `--vrf-slots` for validators with VRF keys. On success the path of the `<name>.bin` file is printed to stdout.
 
+**Keystore compatibility.** ERC-8519 includes the 40-byte public key in the checksum. Earlier version 5 keystores that omitted it fail verification. Resuming `pq-keys` leaves existing keystores unchanged. To regenerate them, use a fresh `--out-loc` with the same mnemonic, BIP-39 passphrase (if used), chain ID, role, accounts and ranges. Keep the signing history of any keys already in use to prevent leaf reuse.
+
 Example, the first 4 validators of a mnemonic on Hoodi, with leanXMSS keys over the first `2^16` leaves and VRF keys over the first `2^20` slots:
 ```shell
 eth2-val-tools pq-keys --mnemonic="$(eth2-val-tools mnemonic)" --chain-id=560048 --source-min=0 --source-max=4 \
